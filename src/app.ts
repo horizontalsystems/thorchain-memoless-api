@@ -20,6 +20,7 @@ import { RegistrationController } from './controllers/registration.controller';
 // Config
 import { getNetworkConfig, validateEnvironmentVariables } from './config/network.config';
 import { SwaggerConfig } from './config/swagger.config';
+import { isExemptCaller } from './utils/exempt-callers';
 
 export class MemolessApiApplication {
   private app: express.Application;
@@ -97,18 +98,11 @@ export class MemolessApiApplication {
     const trustProxy = parseTrustProxy(process.env.TRUST_PROXY);
     if (trustProxy !== undefined) this.app.set('trust proxy', trustProxy);
 
-    // Callers exempt from the limiter, by req.ip: e.g. a backend on the same host calling this API
-    // directly (RATE_LIMIT_EXEMPT_IPS=127.0.0.1,::1), whose requests would otherwise share the
-    // public budget. Requests that come through the proxy carry the client's address, not these.
-    const exemptIps = new Set(
-      (process.env.RATE_LIMIT_EXEMPT_IPS || '').split(',').map(ip => ip.trim()).filter(Boolean)
-    );
-
     // Rate limiting
     const limiter = rateLimit({
       windowMs: 15 * 60 * 1000, // 15 minutes
       max: parseInt(process.env.RATE_LIMIT || '100'), // limit each IP to 100 requests per windowMs
-      skip: req => exemptIps.size > 0 && exemptIps.has((req.ip || '').replace(/^::ffff:/, '')),
+      skip: req => isExemptCaller(req.ip),
       message: {
         error: {
           code: 'RATE_LIMITED',

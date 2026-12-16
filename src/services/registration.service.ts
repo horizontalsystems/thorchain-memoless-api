@@ -6,6 +6,10 @@ import { DatabaseService, RegistrationRecord } from './database.service';
 import { MemoParserService } from './memo-parser.service';
 import { NotificationService, NotificationPayload, FailureNotificationPayload, LowBalanceAlertPayload } from './notification.service';
 import { NetworkConfig, QRCodeData } from '../types';
+import { NotBroadcastError } from '../utils/not-broadcast-error';
+import { pollUntil } from '../utils/poll';
+import { referenceAmountsAround } from '../utils/reference-amount';
+import { RegistrationBudget } from '../utils/registration-budget';
 
 export interface RegistrationRequest {
   asset: string;
@@ -79,6 +83,7 @@ export class RegistrationService {
   private notificationService: NotificationService;
   private memoParserService: MemoParserService;
   private config: NetworkConfig;
+  private registrationBudget = new RegistrationBudget();
 
   constructor(
     memolessService: MemolessService,
@@ -105,8 +110,8 @@ export class RegistrationService {
     return await this.memolessService.getValidAssetsForRegistration();
   }
 
-  // Main registration method
-  async registerMemo(request: RegistrationRequest): Promise<RegistrationResponse> {
+  // Main registration method. `outsideCaller`: not one of our own (see RegistrationBudget).
+  async registerMemo(request: RegistrationRequest, outsideCaller = false): Promise<RegistrationResponse> {
     console.log(`📝 [RegistrationService] Starting memo registration...`);
     console.log(`🪙 [RegistrationService] Asset: ${request.asset}`);
     console.log(`📋 [RegistrationService] Memo: ${request.memo}`);
@@ -147,6 +152,9 @@ export class RegistrationService {
     console.log(`📝 [RegistrationService] Original memo: ${request.memo}`);
     console.log(`📝 [RegistrationService] Processed memo: ${processedMemo}`);
 
+    // The next step spends RUNE, so it counts against the registration limit
+    const releaseBudget = this.registrationBudget.consume(outsideCaller);
+
     // 6. Register memo using memoless service
     console.log(`🚀 [RegistrationService] Step 6: Registering memo on THORChain...`);
     let txHash: string;
@@ -154,6 +162,7 @@ export class RegistrationService {
       txHash = await this.memolessService.registerMemo(request.asset, processedMemo);
       console.log(`📊 [RegistrationService] Transaction hash: ${txHash}`);
     } catch (error) {
+      if (error instanceof NotBroadcastError) releaseBudget();
       console.error(`❌ [RegistrationService] Failed to register memo on THORChain:`, error);
       
       // Send failure notification if enabled
@@ -205,7 +214,7 @@ export class RegistrationService {
       throw error; // Re-throw the original error
     }
 
-    // 7. Immediately check memo reference
+    // 7. Read the memo reference back (waits for the THORNode API to catch up with the transaction)
     console.log(`🔍 [RegistrationService] Step 7: Checking memo reference...`);
     let memoReference;
     try {
@@ -462,7 +471,12 @@ export class RegistrationService {
 
     // Get usage statistics from THORChain memo check API
     console.log(`📈 [RegistrationService] Getting usage statistics from THORChain...`);
-    const usageStats = await this.getMemoUsageStats(validatedAsset, validatedReference, decimals);
+    // A reference registered moments ago can still read as unregistered on a lagging node, so wait for it
+    const usageStats = await pollUntil(
+      `registration of ${validatedAsset} reference ${validatedReference}`,
+      () => this.getMemoUsageStats(validatedAsset, validatedReference, decimals),
+      stats => !stats.available && !!stats.expires_at && stats.expires_at !== '0'
+    );
 
     // Validate THORChain memo check response according to preflight rules
     console.log(`🔍 [RegistrationService] Validating THORChain memo check response...`);
@@ -919,47 +933,11 @@ export class RegistrationService {
       return result;
     }
     
-    // Step 4: Embed reference in last positions
-    const baseDecimal = truncatedDecimal.substring(0, decimals - referenceLength);
-    let candidate = `${integerPart}.${baseDecimal}${referenceId}`;
-    
-    console.log(`🔧 [RegistrationService] Initial candidate: ${candidate}`);
-    
-    // Step 5: Ensure suggested > requested by incrementing if needed
-    while (parseFloat(candidate) <= parseFloat(normalizedRequested)) {
-      console.log(`⬆️  [RegistrationService] Incrementing: ${candidate} <= ${normalizedRequested}`);
-      candidate = this.incrementBeforeReference(candidate, referenceId, decimals);
-      console.log(`🔢 [RegistrationService] New candidate: ${candidate}`);
-    }
-    
-    console.log(`✅ [RegistrationService] Final suggested amount: ${candidate}`);
-    return candidate;
-  }
+    // Step 4: The closest amount above the requested one that ends in the reference
+    const suggested = referenceAmountsAround(normalizedRequested, referenceId, decimals).above;
 
-  // Helper method to increment the digit before the reference ID
-  private incrementBeforeReference(amount: string, referenceId: string, decimals: number): string {
-    const [integerPart, decimalPart] = amount.split('.');
-    const referenceLength = referenceId.length;
-    
-    // Get the part before the reference
-    const beforeReference = decimalPart.substring(0, decimals - referenceLength);
-    
-    // Convert to number, increment, and handle carry-over
-    let beforeNum = parseInt(beforeReference || '0');
-    beforeNum += 1;
-    
-    // Handle carry-over to integer part
-    const maxBeforeValue = Math.pow(10, decimals - referenceLength) - 1;
-    if (beforeNum > maxBeforeValue) {
-      // Carry over to integer part
-      const newInteger = (parseInt(integerPart) + 1).toString();
-      const newBefore = '0'.repeat(decimals - referenceLength);
-      return `${newInteger}.${newBefore}${referenceId}`;
-    }
-    
-    // Pad with zeros to maintain length
-    const paddedBefore = beforeNum.toString().padStart(decimals - referenceLength, '0');
-    return `${integerPart}.${paddedBefore}${referenceId}`;
+    console.log(`✅ [RegistrationService] Final suggested amount: ${suggested}`);
+    return suggested;
   }
 
   /**
@@ -1049,8 +1027,6 @@ export class RegistrationService {
       console.warn(`⚠️ [RegistrationService] Failed to fetch asset data, using defaults:`, error);
     }
 
-    const referenceLength = request.reference.length;
-
     // Step 2: Normalize requested amount to asset decimals (truncate, don't round)
     const [integerPart, decimalPartRaw = ''] = request.requested_amount.split('.');
     const truncatedDecimal = decimalPartRaw.substring(0, decimals).padEnd(decimals, '0');
@@ -1058,8 +1034,11 @@ export class RegistrationService {
     console.log(`📐 [RegistrationService] Normalized requested: ${normalizedAmount}`);
 
     // Step 3: Generate both round up and round down suggestions
-    const roundUpSuggestion = this.calculateSingleSuggestion(normalizedAmount, request.reference, decimals, 'up');
-    const roundDownSuggestion = this.calculateSingleSuggestion(normalizedAmount, request.reference, decimals, 'down');
+    const { above: roundUpSuggestion, atOrBelow: roundDownSuggestion } = referenceAmountsAround(
+      normalizedAmount,
+      request.reference,
+      decimals
+    );
 
     console.log(`✅ [RegistrationService] Round up suggestion: ${roundUpSuggestion}`);
     console.log(`✅ [RegistrationService] Round down suggestion: ${roundDownSuggestion}`);
@@ -1083,80 +1062,6 @@ export class RegistrationService {
       rounded_up_difference_usd: roundUpDifferenceUSD.toFixed(2),
       rounded_down_difference_usd: roundDownDifferenceUSD.toFixed(2)
     };
-  }
-
-  // Helper method to calculate a single suggestion with rounding direction
-  private calculateSingleSuggestion(normalizedAmount: string, reference: string, decimals: number, direction: 'up' | 'down'): string {
-    const [integerPart, decimalPart] = normalizedAmount.split('.');
-    const referenceLength = reference.length;
-    
-    // Step 1: Embed reference at the end
-    let newDecimalPart = decimalPart.substring(0, decimals - referenceLength) + reference;
-    let workingAmount = `${integerPart}.${newDecimalPart}`;
-    
-    const originalFloat = parseFloat(normalizedAmount);
-    let workingFloat = parseFloat(workingAmount);
-    
-    console.log(`🔧 [RegistrationService] Initial ${direction} candidate: ${workingAmount}`);
-    
-    if (direction === 'up') {
-      // Round up logic: increment until we're higher than requested
-      while (workingFloat <= originalFloat) {
-        console.log(`⬆️ [RegistrationService] Incrementing: ${workingAmount} <= ${normalizedAmount}`);
-        workingAmount = this.incrementBeforeReference(workingAmount, reference, decimals);
-        workingFloat = parseFloat(workingAmount);
-      }
-    } else {
-      // Round down logic: decrement until we're lower than or equal to requested
-      while (workingFloat > originalFloat) {
-        console.log(`⬇️ [RegistrationService] Decrementing: ${workingAmount} > ${normalizedAmount}`);
-        workingAmount = this.decrementBeforeReference(workingAmount, referenceLength);
-        workingFloat = parseFloat(workingAmount);
-      }
-    }
-    
-    console.log(`✅ [RegistrationService] Final ${direction} suggestion: ${workingAmount}`);
-    return workingAmount;
-  }
-
-  // Helper method to decrement the digit before the reference ID
-  private decrementBeforeReference(amount: string, referenceLength: number): string {
-    const [integerPart, decimalPart] = amount.split('.');
-    const digits = decimalPart.split('');
-    const decrementIndex = decimalPart.length - referenceLength - 1;
-    
-    if (decrementIndex >= 0) {
-      let currentDigit = parseInt(digits[decrementIndex]);
-      
-      if (currentDigit > 0) {
-        // Simple decrement
-        digits[decrementIndex] = (currentDigit - 1).toString();
-      } else {
-        // Need to borrow from previous digits
-        let borrowIndex = decrementIndex;
-        while (borrowIndex >= 0 && digits[borrowIndex] === '0') {
-          digits[borrowIndex] = '9';
-          borrowIndex--;
-        }
-        
-        if (borrowIndex >= 0) {
-          digits[borrowIndex] = (parseInt(digits[borrowIndex]) - 1).toString();
-        } else {
-          // Need to borrow from integer part
-          let intValue = parseInt(integerPart);
-          if (intValue > 0) {
-            intValue--;
-            digits[0] = '9';
-            return `${intValue}.${digits.join('')}`;
-          } else {
-            // Cannot decrement further, return minimum possible
-            return `0.${'0'.repeat(decimalPart.length - referenceLength)}${amount.slice(-referenceLength)}`;
-          }
-        }
-      }
-    }
-    
-    return `${integerPart}.${digits.join('')}`;
   }
 
   /**

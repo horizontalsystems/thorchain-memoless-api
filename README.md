@@ -73,6 +73,10 @@ CORS_ORIGINS=http://localhost:8080,http://localhost:3000,http://localhost:3001
 
 # Rate Limiting
 RATE_LIMIT=100
+# Registrations the hot wallet pays for, all callers together (0 = no limit). Callers outside
+# RATE_LIMIT_EXEMPT_IPS, when that is set, get at most half of each limit.
+REGISTRATION_LIMIT_PER_HOUR=60
+REGISTRATION_LIMIT_PER_DAY=600
 
 # Logging
 LOG_LEVEL=info

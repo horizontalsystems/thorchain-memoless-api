@@ -1,5 +1,6 @@
 import { Registry } from '@cosmjs/proto-signing';
-import { SigningStargateClient } from '@cosmjs/stargate';
+import { BroadcastTxError, SigningStargateClient } from '@cosmjs/stargate';
+import { NotBroadcastError } from '../utils/not-broadcast-error';
 import { WalletService } from './wallet.service';
 import { TransactionParams, TransactionResponse, NetworkConfig } from '../types';
 import { createMsgDeposit, registerMsgDeposit } from '../utils/msgDeposit';
@@ -95,7 +96,21 @@ export class TransactionService {
     }
   }
 
+  /** Throws NotBroadcastError when the transaction certainly never entered a block and so cost nothing. */
   async broadcastTransaction(params: TransactionParams): Promise<TransactionResponse> {
+    const attempt = { mayHaveSpent: false };
+    try {
+      return await this.signAndSend(params, attempt);
+    } catch (error) {
+      if (attempt.mayHaveSpent) throw error;
+      throw new NotBroadcastError((error as Error).message);
+    }
+  }
+
+  private async signAndSend(
+    params: TransactionParams,
+    attempt: { mayHaveSpent: boolean }
+  ): Promise<TransactionResponse> {
     console.log(`🚀 [TransactionService] Starting transaction broadcast...`);
     console.log(`💰 [TransactionService] Asset: ${params.asset}, Amount: ${params.amount}`);
     console.log(`📝 [TransactionService] Memo: ${params.memo || 'none'}`);
@@ -196,6 +211,7 @@ export class TransactionService {
         useMsgDeposit: params.useMsgDeposit
       });
 
+      attempt.mayHaveSpent = true;
       const response = await client.signAndBroadcast(
         signerAddress,
         [message],
@@ -217,6 +233,8 @@ export class TransactionService {
 
     } catch (error) {
       console.error('❌ Broadcasting error:', error);
+      // The node refused it before it reached a block. Any other failure may have come after that.
+      if (error instanceof BroadcastTxError) attempt.mayHaveSpent = false;
       
       // Handle specific error cases
       if (error instanceof Error && error.message.includes('tx already exists in cache')) {
@@ -226,6 +244,8 @@ export class TransactionService {
       if (error instanceof Error && error.message.includes('account sequence mismatch')) {
         console.log('🔄 Sequence mismatch detected - attempting retry...');
         
+        const firstMayHaveSpent = attempt.mayHaveSpent;
+
         // Wait and retry once with fresh client
         await new Promise(resolve => setTimeout(resolve, 2000));
         
@@ -237,6 +257,7 @@ export class TransactionService {
             { registry }
           );
           
+          attempt.mayHaveSpent = true;
           const retryResponse = await freshClient.signAndBroadcast(
             signerAddress,
             [message],
@@ -257,6 +278,7 @@ export class TransactionService {
           };
         } catch (retryError) {
           console.error('❌ Retry also failed:', retryError);
+          if (retryError instanceof BroadcastTxError) attempt.mayHaveSpent = firstMayHaveSpent;
           throw new Error(`Transaction failed after retry: ${(retryError as Error).message}`);
         }
       }

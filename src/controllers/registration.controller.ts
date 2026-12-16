@@ -1,5 +1,8 @@
 import { Request, Response } from 'express';
 import { RegistrationService } from '../services/registration.service';
+import { hasExemptCallers, isExemptCaller } from '../utils/exempt-callers';
+import { isPlainDecimal } from '../utils/reference-amount';
+import { RegistrationBudgetError } from '../utils/registration-budget';
 
 export interface RegistrationRequest {
   asset: string;
@@ -83,13 +86,25 @@ export class RegistrationController {
         ...(requested_in_asset_amount && { requested_in_asset_amount })
       };
 
-      const result = await this.registrationService.registerMemo(registrationRequest);
+      const outsideCaller = hasExemptCallers() && !isExemptCaller(req.ip);
+      const result = await this.registrationService.registerMemo(registrationRequest, outsideCaller);
       
       res.status(201).json(result);
     } catch (error) {
       console.error('Error registering memo:', error);
       
       // Handle specific error types
+      if (error instanceof RegistrationBudgetError) {
+        res.status(429).json({
+          success: false,
+          error: {
+            code: 'REGISTRATION_LIMIT',
+            message: 'Memo registration is temporarily limited, please try again later.'
+          }
+        });
+        return;
+      }
+
       if ((error as Error).message.includes('already registered')) {
         res.status(409).json({
           success: false,
@@ -338,9 +353,9 @@ export class RegistrationController {
         return;
       }
 
-      // Validate requested amount format (should be valid number)
-      const requestedFloat = parseFloat(requested_amount);
-      if (isNaN(requestedFloat) || requestedFloat <= 0) {
+      // Validate requested amount format (a plain decimal number, e.g. "1.5")
+      const requestedAmount = String(requested_amount);
+      if (!isPlainDecimal(requestedAmount) || parseFloat(requestedAmount) <= 0) {
         res.status(400).json({
           success: false,
           error: {
@@ -355,7 +370,7 @@ export class RegistrationController {
       const result = await this.registrationService.calculateAmountSuggestions({
         asset,
         reference,
-        requested_amount
+        requested_amount: requestedAmount
       });
 
       res.json({

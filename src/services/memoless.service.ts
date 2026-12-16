@@ -13,6 +13,8 @@ import {
 import { ThorchainApiService } from './thorchain-api.service';
 import { TransactionService } from './transaction.service';
 import { WalletService } from './wallet.service';
+import { NotBroadcastError } from '../utils/not-broadcast-error';
+import { pollUntil } from '../utils/poll';
 
 export interface MemolessValidationResult {
   isValid: boolean;
@@ -135,11 +137,21 @@ export class MemolessService {
     };
   }
 
-  // Register memo with MsgDeposit (Step 3 from memoless.md)
+  // Get the reference of a confirmed registration (Step 4 from memoless.md). The transaction is paid
+  // for by now, so every failure is retried, not only "not found".
   async getMemoReference(txHash: string): Promise<MemoReference> {
-    return await this.thorchainApi.getMemoReference(txHash);
+    const memoReference = await pollUntil(
+      `memo reference of ${txHash}`,
+      () => this.thorchainApi.getMemoReference(txHash),
+      found => !!found?.reference
+    );
+    if (!memoReference?.reference) {
+      throw new Error(`No reference in THORChain's answer for transaction ${txHash}`);
+    }
+    return memoReference;
   }
 
+  // Register memo with MsgDeposit (Step 3 from memoless.md)
   async registerMemo(asset: string, memo: string): Promise<string> {
     try {
       const registrationMemo = `REFERENCE:${asset}:${memo}`;
@@ -160,51 +172,9 @@ export class MemolessService {
       return result.transactionHash;
     } catch (error) {
       console.error('Error registering memo:', error);
-      throw new Error(`Failed to register memo: ${(error as Error).message}`);
+      const message = `Failed to register memo: ${(error as Error).message}`;
+      throw error instanceof NotBroadcastError ? new NotBroadcastError(message) : new Error(message);
     }
-  }
-
-  // Get memo reference with retry logic (Step 4 from memoless.md)
-  async getMemoReferenceWithRetry(
-    txId: string, 
-    maxRetries: number = 5,
-    initialDelay: number = 6000
-  ): Promise<MemoReference> {
-    let lastError: Error | null = null;
-    
-    for (let attempt = 1; attempt <= maxRetries; attempt++) {
-      try {
-        console.log(`Attempt ${attempt}/${maxRetries} to retrieve memo reference for ${txId}`);
-        
-        if (attempt > 1) {
-          // Exponential backoff: 6s, 12s, 24s, 48s, 96s
-          const delay = initialDelay * Math.pow(2, attempt - 1);
-          console.log(`Waiting ${delay/1000}s before retry...`);
-          await new Promise(resolve => setTimeout(resolve, delay));
-        } else {
-          // Initial delay
-          await new Promise(resolve => setTimeout(resolve, initialDelay));
-        }
-        
-        const response = await this.thorchainApi.getMemoReference(txId);
-        
-        if (response && response.reference) {
-          console.log(`Successfully retrieved memo reference on attempt ${attempt}:`, response);
-          return response;
-        } else {
-          throw new Error('Reference ID not found in response');
-        }
-      } catch (error) {
-        lastError = error as Error;
-        console.warn(`Attempt ${attempt} failed:`, error);
-        
-        if (attempt === maxRetries) {
-          break;
-        }
-      }
-    }
-    
-    throw new Error(`Failed to retrieve memo reference after ${maxRetries} attempts: ${lastError?.message}`);
   }
 
   // Validate memo registration with amount (Step 4.5 from memoless.md)

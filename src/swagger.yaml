@@ -237,6 +237,12 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/ErrorResponse'
+        '429':
+          description: Registration limit reached (REGISTRATION_LIMIT) or too many requests (RATE_LIMITED)
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
         '500':
           description: Registration failed
           content:
@@ -293,6 +299,9 @@ paths:
         - Checks reference ID format and availability  
         - Validates amount format and dust threshold
         - Verifies memo format compatibility
+
+        A reference THORChain does not show as registered is re-checked for up to 12 seconds before the
+        check fails, because a new registration can take a block or two to become visible.
         
         **Use this endpoint to:**
         - Pre-validate parameters before calling /register

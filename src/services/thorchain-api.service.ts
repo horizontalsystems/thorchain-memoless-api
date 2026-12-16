@@ -171,7 +171,10 @@ export class ThorchainApiService {
       
       return response.data;
     } catch (error) {
-      console.error(`❌ [ThorchainApiService] Error fetching memo reference for ${txId}:`, error);
+      // One line, not the whole axios error: this is polled while a fresh registration propagates
+      const response = (error as any).response;
+      const reason = response ? `${response.status} ${JSON.stringify(response.data)}` : (error as Error).message;
+      console.error(`❌ [ThorchainApiService] Error fetching memo reference for ${txId}: ${reason}`);
       throw new Error(`Failed to fetch memo reference for transaction ${txId}`);
     }
   }
